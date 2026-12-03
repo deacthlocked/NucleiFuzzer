@@ -138,7 +138,39 @@ SCAN_AND_SONIFY_SCHEMA = {
     },
 }
 
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"mcp-smoke-client","version":"1.0.0"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scan_and_sonify_rf","arguments":{"max_items":4,"play":false}}}' \
+  | python3 ~/em_sonify_mcp_server.py \
+  | python3 -c '
+import base64, json, sys
 
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    res = msg.get("result") or {}
+    if mid == 1:
+        srv = res.get("serverInfo")
+        proto = res.get("protocolVersion")
+        print(f"[id=1 initialize] server={srv} proto={proto}")
+    elif mid == 2:
+        names = [t.get("name") for t in res.get("tools", [])]
+        print(f"[id=2 tools/list] tools={names}")
+    elif mid == 3:
+        print(f"[id=3 scan_and_sonify_rf] isError={res.get(\"isError\")}")
+        for block in res.get("content", []):
+            btype = block.get("type")
+            if btype == "text":
+                print("  TEXT:", block.get("text"))
+            elif btype == "audio":
+                raw_wav = base64.b64decode(block.get("data", ""))
+                mime = block.get("mimeType")
+                print(f"  AUDIO: mime={mime} bytes={len(raw_wav)}")
+'
 def send_response(msg_id, result=None, error=None):
     payload = {"jsonrpc": "2.0", "id": msg_id}
     if error is not None:
