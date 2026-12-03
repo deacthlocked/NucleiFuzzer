@@ -3,6 +3,236 @@ cat << 'EOF' > ~/em_sonify_mcp_server.py
 #!/usr/bin/env python3
 import json
 import os
+import re
+import subprocess
+import sys
+
+SCRIPT_PATH = os.path.expanduser(os.environ.get("EM_SONIFY_SCRIPT", "~/em_sonify_mcp.sh"))
+SERVER_INFO = {"name": "em-sonify-mcp", "version": "1.1.0"}
+
+SONIFY_RF_SCHEMA = {
+    "name": "sonify_rf",
+    "description": "Generate an RF sonification WAV and return MCP audio content for a BSSID, ESSID, and RSSI.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "bssid": {
+                "type": "string",
+                "description": "Access point BSSID MAC address (e.g., AA:BB:CC:11:22:33)",
+                "default": "00:00:00:00:00:00",
+            },
+            "essid": {
+                "type": "string",
+                "description": "Network ESSID label",
+                "default": "UNKNOWN_ESSID",
+            },
+            "rssi": {
+                "type": "number",
+                "description": "Signal strength in dBm (e.g., -30 to -95)",
+                "default": -65,
+            },
+            "play": {
+                "type": "boolean",
+                "description": "Play WAV audio in the terminal if a player is available",
+                "default": False,
+            },
+            "out_wav": {
+                "type": "string",
+                "description": "Optional output WAV file path",
+                "default": "/tmp/em_spectrum_scan.wav",
+            },
+        },
+    },
+}
+
+SONIFY_RF_BATCH_SCHEMA = {
+    "name": "sonify_rf_batch",
+    "description": "Sonify a sequence of BSSID, ESSID, and RSSI entries and return combined MCP audio content.",
+    "inputSchema": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "description": "Ordered list of RF entries to sonify in sequence",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "bssid": {"type": "string", "default": "00:00:00:00:00:00"},
+                        "essid": {"type": "string", "default": "UNKNOWN_ESSID"},
+                        "rssi": {"type": "number", "default": -65},
+                        "out_wav": {"type": "string"},
+                    },
+                },
+            },
+            "play": {
+                "type": "boolean",
+                "description": "Play each generated WAV in sequence if a terminal player is available",
+                "default": False,
+            },
+            "out_prefix": {
+                "type": "string",
+                "description": "Base path prefix when item out_wav is omitted",
+                "default": "/tmp/em_batch",
+            },
+        },
+    },
+}
+
+
+def send_response(msg_id, result=None, error=None):
+    payload = {"jsonrpc": "2.0", "id": msg_id}
+    if error is not None:
+        payload["error"] = error
+    else:
+        payload["result"] = result
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+
+def invoke_script(bssid, essid, rssi, out_wav, play):
+    if not os.path.isfile(SCRIPT_PATH):
+        raise RuntimeError(f"Sonification script not found at {SCRIPT_PATH}")
+
+    cmd = [
+        SCRIPT_PATH,
+        "--bssid", str(bssid),
+        "--essid", str(essid),
+        "--rssi", str(int(round(float(rssi)))),
+        "--out", str(out_wav),
+        "--mcp-json",
+    ]
+    if play:
+        cmd.append("--play")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        sys.stderr.flush()
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"Script failed (exit {proc.returncode}): {proc.stderr.strip()}")
+
+    stdout_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not stdout_lines:
+        raise RuntimeError("No JSON payload emitted by sonification script.")
+
+    return json.loads(stdout_lines[-1])
+
+
+def run_sonify_rf(args):
+    bssid = str(args.get("bssid", "00:00:00:00:00:00"))
+    essid = str(args.get("essid", "UNKNOWN_ESSID"))
+    rssi = args.get("rssi", -65)
+    out_wav = str(args.get("out_wav", "/tmp/em_spectrum_scan.wav"))
+    play = bool(args.get("play", False))
+
+    parsed = invoke_script(bssid, essid, rssi, out_wav, play)
+    return {"content": parsed.get("content", []), "isError": False}
+
+
+def run_sonify_rf_batch(args):
+    items = args.get("items")
+    if not isinstance(items, list) or len(items) == 0:
+        raise ValueError("'items' must be a non-empty list of RF entries.")
+
+    play = bool(args.get("play", False))
+    out_prefix = str(args.get("out_prefix", "/tmp/em_batch"))
+
+    combined_content = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Batch item at index {idx} must be an object.")
+        bssid = str(item.get("bssid", "00:00:00:00:00:00"))
+        essid = str(item.get("essid", "UNKNOWN_ESSID"))
+        rssi = item.get("rssi", -65)
+        safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", bssid) or f"idx{idx}"
+        default_wav = f"{out_prefix}_{idx:02d}_{safe_tag}.wav"
+        out_wav = str(item.get("out_wav") or default_wav)
+
+        parsed = invoke_script(bssid, essid, rssi, out_wav, play)
+        for block in parsed.get("content", []):
+            if isinstance(block, dict) and block.get("type") == "text":
+                block = {**block, "text": f"[{idx + 1}/{len(items)}] {block.get('text', '')}"}
+            combined_content.append(block)
+
+    return {"content": combined_content, "isError": False}
+
+
+def handle_message(msg):
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        client_version = params.get("protocolVersion", "2024-11-05")
+        send_response(
+            msg_id,
+            {
+                "protocolVersion": client_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            },
+        )
+    elif method == "notifications/initialized": su
+        return
+    elif method == "ping":
+        send_response(msg_id, {})
+    elif method == "tools/list":
+        send_response(msg_id, {"tools": [SONIFY_RF_SCHEMA, SONIFY_RF_BATCH_SCHEMA]})
+    elif method == "tools/call":
+        tool_name = params.get("name")
+        arguments = params.get("arguments") or {}
+        try:
+            if tool_name == "sonify_rf":
+                result = run_sonify_rf(arguments)
+            elif tool_name == "sonify_rf_batch":
+                result = run_sonify_rf_batch(arguments)
+            else:
+                send_response(
+                    msg_id,
+                    error={"code": -32601, "message": f"Unknown tool: {tool_name}"},
+                )
+                return
+            send_response(msg_id, result)
+        except Exception as exc:
+            send_response(
+                msg_id,
+                {
+                    "content": [{"type": "text", "text": f"Error: {exc}"}],
+                    "isError": True,
+                },
+            )
+    elif msg_id is not None:
+        send_response(
+            msg_id,
+            error={"code": -32601, "message": f"Method not found: {method}"},
+        )
+
+
+def main():
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"[!] Invalid JSON-RPC frame: {exc}\n")
+            sys.stderr.flush()
+            continue
+        handle_message(msg)
+
+
+if __name__ == "__main__":
+    main()
+EOF
+chmod +x ~/em_sonify_mcp_server.py
+cat << 'EOF' > ~/em_sonify_mcp_server.py
+#!/usr/bin/env python3
+import json
+import os
 import subprocess
 import sys
 
