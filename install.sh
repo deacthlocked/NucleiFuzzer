@@ -81,3 +81,43 @@ echo "✅ Installed Successfully (v4.0 Python Edition)"
 echo "📁 Location: $INSTALL_DIR"
 echo "⚡ Run: nf -h"
 echo "======================================"
+cat << 'EOF' > ~/scpi_psu_off.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+PORT="${1:-/dev/ttyUSB0}"
+
+if [ ! -e "$PORT" ]; then
+  echo "Error: Serial device $PORT not found." >&2
+  exit 1
+fi
+
+if command -v stty >/dev/null 2>&1; then
+  stty -F "$PORT" 9600 cs8 -cstopb -parenb -echo raw 2>/dev/null || true
+fi
+
+exec 3<>"$PORT"
+trap 'exec 3>&- 3<&-' EXIT
+
+send_query() {
+  printf '%s\r\n' "$1" >&3
+  sleep 0.2
+}
+
+read_replies() {
+  while IFS= read -r -t 0.5 line <&3; do
+    printf 'PSU: %s\n' "$line"
+  done
+}
+# Query measured current and voltage prior to disabling output
+send_query "MEAS:CURR?"
+read_replies
+send_query "MEAS:VOLT?"
+read_replies
+# Disable output and verify final state
+send_query "OUTP OFF"
+read_replies
+send_query "OUTP?"
+read_replies
+EOF
+chmod +x ~/scpi_psu_off.sh
