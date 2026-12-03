@@ -5,7 +5,7 @@ pgrep -f "[w]atch_kali_bg.sh" && tail -n 10 ~/kali-bg.log
 # ==========================================
 # 🔧 NUCLEIFUZZER DEPENDENCY ENGINE (v3.3 PRO)
 # ==========================================
-
+ps aux | grep -E "[p]ulseaudio|[p]ipewire|[k]ali|[p]root"
 # ------------------------------------------
 # ⚡ FAST CHECK MODE (NEW)
 # ------------------------------------------
