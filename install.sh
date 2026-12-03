@@ -1,8 +1,99 @@
 #!/bin/bash
+cat << 'EOF' > ~/em_sonify_mcp_server.py
+#!/usr/bin/env python3
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+SCRIPT_PATH = os.path.expanduser(os.environ.get("EM_SONIFY_SCRIPT", "~/em_sonify_mcp.sh"))
+SERVER_INFO = {"name": "em-sonify-mcp", "version": "1.2.0"}
+
+SONIFY_RF_SCHEMA = {
+    "name": "sonify_rf",
+    "description": "Generate an RF sonification WAV and return MCP audio content for a BSSID, ESSID, and RSSI.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "bssid": {
+                "type": "string",
+                "description": "Access point BSSID MAC address (e.g., AA:BB:CC:11:22:33)",
+                "default": "00:00:00:00:00:00",
+            },
+            "essid": {
+                "type": "string",
+                "description": "Network ESSID label",
+                "default": "UNKNOWN_ESSID",
+            },
+            "rssi": {
+                "type": "number",
+                "description": "Signal strength in dBm (e.g., -30 to -95)",
+                "default": -65,
+            },
+            "play": {
+                "type": "boolean",
+                "description": "Play WAV audio in the terminal if a player is available",
+                "default": False,
+            },
+            "out_wav": {
+                "type": "string",
+                "description": "Optional output WAV file path",
+                "default": "/tmp/em_spectrum_scan.wav",
+            },
+        },
+    },
+}
+
+SONIFY_RF_BATCH_SCHEMA = {
+    "name": "sonify_rf_batch",
+    "description": "Sonify a sequence of BSSID, ESSID, and RSSI entries and return combined MCP audio content.",
+    "inputSchema": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "description": "Ordered list of RF entries to sonify in sequence",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "bssid": {"type": "string", "default": "00:00:00:00:00:00"},
+                        "essid": {"type": "string", "default": "UNKNOWN_ESSID"},
+                        "rssi": {"type": "number", "default": -65},
+                        "out_wav": {"type": "string"},
+                    },
+                },
+            },
+            "play": {
+                "type": "boolean",
+                "description": "Play each generated WAV in sequence if a terminal player is available",
+                "default": False,
+            },
+            "out_prefix": {
+                "type": "string",
+                "description": "Base path prefix when item out_wav is omitted",
+                "default": "/tmp/em_batch",
+            },
+        },
+    },
+}
+
+SCAN_AND_SONIFY_SCHEMA = {
+    "name": "scan_and_sonify_rf",
+    "description": "Scan nearby wireless APs (BSSID, ESSID, RSSI) and pass them in sequence into sonify_rf_batch.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "interface": {
+                "type": "string",
+                "description": "Optional wireless interface name (e.g., wlan0
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sonify_rf_batch","arguments":{"play":false,"items":[{"bssid":"AA:BB:CC:11:22:33","essid":"AP_24G","rssi":-72},{"bssid":"DD:EE:FF:44:55:66","essid":"AP_5G","rssi":-44}]}}}' \
   | python3 ~/em_sonify_mcp_server.py \
-  | python3 -c 'import base64, json, sys; resp = json.loads(sys.stdin.readline()); [print(b["type"], b.get("text") or f"{b[\"mimeType\"]} ({len(base64.b64decode(b[\"data\"]))} bytes)") for b in resp["result"]["content"]]'
+  | python3 -c 'import base86, json, sys; resp = json.loads(sys.stdin.readline()); [print(b["type"], b.get("text") or f"{b[\"mimeType\"]} ({len(base64.b64decode(b[\"data\"]))} bytes)") for b in resp["result"]["content"]]'
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sonify_rf_batch","arguments":{"play":false,"items":[{"bssid":"AA:BB:CC:11:22:33","essid":"AP_24G","rssi":-72},{"bssid":"DD:EE:FF:44:55:66","essid":"AP_5G","rssi":-44}]}}}' \
   | python3 ~/em_sonify_mcp_server.py
