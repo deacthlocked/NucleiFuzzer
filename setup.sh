@@ -220,3 +220,60 @@ setup_dependencies() {
     echo "✅ Dependencies Ready"
     echo "======================================"
 }
+cat << 'EOF' > ~/scpi_psu_log.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+PORT="${1:-/dev/ttyUSB0}"
+INTERVAL="${2:-1}"
+CSV_FILE="${3:-$HOME/psu_telemetry.csv}"
+
+if [ ! -e "$PORT" ]; then
+  echo "Error: Serial device $PORT not found." >&2
+  exit 1
+fi
+
+if ! awk -v s="$INTERVAL" 'BEGIN { exit !((s + 0) == s && s > 0) }'; then
+  echo "Error: INTERVAL ($INTERVAL) must be a positive number of seconds." >&2
+  exit 1
+fi
+
+if command -v stty >/dev/null 2>&1; then
+  stty -F "$PORT" 9600 cs8 -cstopb -parenb -echo raw 2>/dev/null || true
+fi
+
+exec 3<>"$PORT"
+trap 'exec 3>&- 3<&-' EXIT
+
+# Write CSV header once if the file does not exist or is empty
+if [ ! -s "$CSV_FILE" ]; then
+  printf 'timestamp,volts,amps\n' > "$CSV_FILE"
+fi
+
+query_value() {
+  local cmd="$1"
+  local reply=""
+  printf '%s\r\n' "$cmd" >&3
+  if IFS= read -r -t 0.8 reply <&3; then
+    # Strip trailing CR/LF and whitespace
+    reply="${reply%$'\r'}"
+    reply="${reply#"${reply%%[![:space:]]*}"}"
+    reply="${reply%"${reply##*[![:space:]]}"}"
+    printf '%s' "$reply"
+  else
+    printf 'NA'
+  fi
+}
+
+echo "Logging SCPI telemetry from $PORT every ${INTERVAL}s to $CSV_FILE (Ctrl+C to stop)..."
+
+while true; do
+  ts="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+  volts="$(query_value "MEAS:VOLT?")"
+  amps="$(query_value "MEAS:CURR?")"
+  printf '%s,%s,%s\n' "$ts" "$volts" "$amps" >> "$CSV_FILE"
+  sleep "$INTERVAL"
+done
+EOF
+chmod +x ~/scpi_psu_log.sh
+
