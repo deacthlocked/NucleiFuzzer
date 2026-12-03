@@ -276,4 +276,5 @@ while true; do
 done
 EOF
 chmod +x ~/scpi_psu_log.sh
+tail -f ~/psu_telemetry.csv
 
