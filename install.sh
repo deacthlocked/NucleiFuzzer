@@ -1,4 +1,89 @@
 #!/bin/bash
+cat << 'EOF' > ~/em_sonify_mcp_server.py
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+SCRIPT_PATH = os.path.expanduser(os.environ.get("EM_SONIFY_SCRIPT", "~/em_sonify_mcp.sh"))
+SERVER_INFO = {"name": "em-sonify-mcp", "version": "1.0.0"}
+
+TOOL_SCHEMA = {
+    "name": "sonify_rf",
+    "description": "Generate an RF sonification WAV and return MCP audio content for a BSSID, ESSID, and RSSI.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "bssid": {
+                "type": "string",
+                "description": "Access point BSSID MAC address (e.g., AA:BB:CC:11:22:33)",
+                "default": "00:00:00:00:00:00",
+            },
+            "essid": {
+                "type": "string",
+                "description": "Network ESSID label",
+                "default": "UNKNOWN_ESSID",
+            },
+            "rssi": {
+                "type": "number",
+                "description": "Signal strength in dBm (e.g., -30 to -95)",
+                "default": -65,
+            },
+            "play": {
+                "type": "boolean",
+                "description": "Play WAV audio in the terminal if a player is available",
+                "default": False,
+            },
+            "out_wav": {
+                "type": "string",
+                "description": "Optional output WAV file path",
+                "default": "/tmp/em_spectrum_scan.wav",
+            },
+        },
+    },
+}
+
+
+def send_response(msg_id, result=None, error=None):
+    payload = {"jsonrpc": "2.0", "id": msg_id}
+    if error is not None:
+        payload["error"] = error
+    else:
+        payload["result"] = result
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+
+def run_sonify_rf(args):
+    if not os.path.isfile(SCRIPT_PATH):
+        raise RuntimeError(f"Sonification script not found at {SCRIPT_PATH}")
+
+    bssid = str(args.get("bssid", "00:00:00:00:00:00"))
+    essid = str(args.get("essid", "UNKNOWN_ESSID"))
+    rssi = str(int(round(float(args.get("rssi", -65)))))
+    out_wav = str(args.get("out_wav", "/tmp/em_spectrum_scan.wav"))
+    play = bool(args.get("play", False))
+
+    cmd = [
+        SCRIPT_PATH,
+        "--bssid", bssid,
+        "--essid", essid,
+        "--rssi", rssi,
+        "--out", out_wav,
+        "--mcp-json",
+    ]
+    if play:
+        cmd.append("--play")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        sys.stderr.flush()
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"Script failed (exit {proc.returncode}): {proc.stderr.strip()}")
+    (stdout) = json
 cat << 'EOF' > ~/scpi_psu_log.sh
 #!/usr/bin/env bash
 set -euo pipefail
