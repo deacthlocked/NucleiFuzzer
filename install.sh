@@ -1,6 +1,10 @@
 #!/bin/bash
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sonify_rf_batch","arguments":{"play":false,"items":[{"bssid":"AA:BB:CC:11:22:33","essid":"AP_24G","rssi":-72},{"bssid":"DD:EE:FF:44:55:66","essid":"AP_5G","rssi":-44}]}}}' \
+  | python3 ~/em_sonify_mcp_server.py \
+  | python3 -c 'import base64, json, sys; resp = json.loads(sys.stdin.readline()); [print(b["type"], b.get("text") or f"{b[\"mimeType\"]} ({len(base64.b64decode(b[\"data\"]))} bytes)") for b in resp["result"]["content"]]'
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sonify_rf_batch","arguments":{"play":false,"items":[{"bssid":"AA:BB:CC:11:22:33","essid":"AP_24G","rssi":-72},{"bssid":"DD:EE:FF:44:55:66","essid":"AP_5G","rssi":-44}]}}}' \
   | python3 ~/em_sonify_mcp_server.py
 cat << 'EOF' > ~/em_sonify_mcp_server.py
 #!/usr/bin/env python3
