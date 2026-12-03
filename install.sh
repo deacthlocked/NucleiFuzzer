@@ -1,4 +1,32 @@
 #!/bin/bash
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"mcp-smoke-client","version":"1.0.0"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scan_and_sonify_rf","arguments":{"max_items":4,"play":false}}}' \
+  | python3 ~/em_sonify_mcp_server.py \
+  | python3 -c '
+import base64, json, sys
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    res = msg.get("result") or {}
+    if mid == 1:
+        print(f"[id=1 initialize] server={res.get(\"serverInfo\")} proto={res.get(\"protocolVersion\")}")
+    elif mid == 2:
+        names = [t.get("name") for t in res.get("tools", [])]
+        print(f"[id=2 tools/list] tools={names}")
+    elif mid == 3:
+        print(f"[id=3 scan_and_sonify_rf] isError={res.get(\"isError\")}")
+        for block in res.get("content", []):
+            btype = block.get("type")
+            if btype == "text":
+                print("  TEXT:", block.get("text"))
+            elif btype == "audio":
+                raw_wav = base64.b64decode(block.get("data", ""))
+                print(f"  AUDIO: mime={block.get(\"mimeType\")} bytes={len(raw_wav)}")
+'
 cat << 'EOF' > ~/em_sonify_mcp_server.py
 #!/usr/bin/env python3
 import json
