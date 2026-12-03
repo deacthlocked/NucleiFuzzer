@@ -89,6 +89,430 @@ SCAN_AND_SONIFY_SCHEMA = {
         "properties": {
             "interface": {
                 "type": "string",
+                "description": "Optional wireless interface name (e.g., wlan0)",
+            },
+            "max_items": {
+                "type": "integer",
+                "description": "Maximum number of strongest APs to sonify",
+                "default": 8,
+            },
+            "play": {
+                "type": "boolean",
+                "description": "Play each generated WAV in sequence if a terminal player is available",
+                "default": False,
+            },
+            "out_prefix": {
+                "type": "string",
+                "description": "Base path prefix for generated batch WAV files",
+                "default": "/tmp/em_scan",
+            },
+        },
+    },
+}
+
+
+def send_response(msg_id, result=None, error=None):
+    payload = {"jsonrpc": "2.0", "id": msg_id}
+    if error is not None:
+        payload["error"] = error
+    else:
+        payload["result"] = result
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+
+def have_cmd(name):
+    return shutil.which(name) is not None
+
+
+def _pct_to_dbm(pct):
+    pct = max(0.0, min(100.0, float(pct)))
+    return int(round((pct / 2.0) - 100.0))
+
+
+def _parse_nmcli_wifi(output):
+    entries = []
+    for raw_line in output.splitlines():
+        if not raw_line.strip():
+            continue
+        unescaped = raw_line.replace(r"\:", "__COLON__")
+        parts = unescaped.split(":")
+        if len(parts) < 3:
+            continue
+        bssid = parts[0].replace("__COLON__", ":").strip().upper()
+        signal_str = parts[-1].strip()
+        essid = ":".join(parts[1:-1]).replace("__COLON__", ":").strip() or "<HIDDEN>"
+        if not re.match(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$", bssid):
+            continue
+        try:
+            rssi = _pct_to_dbm(float(signal_str))
+        except ValueError:
+            rssi = -65
+        entries.append({"bssid": bssid, "essid": essid, "rssi": rssi})
+    return entries
+
+
+def _parse_termux_wifi(output):
+    data = json.loads(output)
+    if not isinstance(data, list):
+        return []
+    entries = []
+    for ap in data:
+        if not isinstance(ap, dict):
+            continue
+        bssid = str(ap.get("bssid", "")).strip().upper()
+        if not re.match(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$", bssid):
+            continue
+        essid = str(ap.get("ssid") or "<HIDDEN>").strip()
+        rssi_raw = ap.get("rssi")
+        if rssi_raw is None:
+            rssi_raw = ap.get("level", -65)
+        try:
+            rssi = int(round(float(rssi_raw)))
+        except (TypeError, ValueError):
+            rssi = -65
+        entries.append({"bssid": bssid, "essid": essid, "rssi": rssi})
+    return entries
+
+
+def _detect_wireless_ifaces():
+    ifaces = []
+    net_dir = "/sys/class/net"
+    if os.path.isdir(net_dir):
+        for name in sorted(os.listdir(net_dir)):
+            if os.path.isdir(os.path.join(net_dir, name, "wireless")):
+                ifaces.append(name)
+    return ifaces
+
+
+def _parse_iw_scan(output):
+    entries = []
+    current = None
+    for line in output.splitlines():
+        bss_match = re.match(r"^BSS\s+([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})", line.strip())
+        if bss_match:
+            if current and current.get("bssid"):
+                entries.append(current)
+            current = {
+                "bssid": bss_match.group(1).upper(),
+                "essid": "<HIDDEN>",
+                "rssi": -65,
+            }
+            continue
+        if current is None:
+            continue
+        sig_match = re.search(r"signal:\s*(-?\d+(?:\.\d+)?)\s*dBm", line)
+        if sig_match:
+            current["rssi"] = int(round(float(sig_match.group(1))))
+        ssid_match = re.match(r"^\s*SSID:\s*(.*)$", line)
+        if ssid_match:
+            val = ssid_match.group(1).strip()
+            if val:
+                current["essid"] = val
+    if current and current.get("bssid"):
+        entries.append(current)
+    return entries
+
+
+def scan_nearby_aps(interface=None, max_items=8):
+    errors = []
+    raw_entries = []
+
+    if have_cmd("nmcli"):
+        cmd = ["nmcli", "-t", "-f", "BSSID,SSID,SIGNAL", "dev", "wifi", "list"]
+        if interface:
+            cmd.extend(["ifname", interface])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0 and proc.stdout.strip():
+            raw_entries = _parse_nmcli_wifi(proc.stdout)
+        else:
+            errors.append(f"nmcli failed: {proc.stderr.strip() or 'no output'}")
+
+    if not raw_entries and have_cmd("termux-wifi-scaninfo"):
+        proc = subprocess.run(["termux-wifi-scaninfo"], capture_output=True, text=True)
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                raw_entries = _parse_termux_wifi(proc.stdout)
+            except json.JSONDecodeError as exc:
+                errors.append(f"termux-wifi-scaninfo JSON parse error: {exc}")
+        else:
+            errors.append(f"termux-wifi-scaninfo failed: {proc.stderr.strip() or 'no output'}")
+
+    if not raw_entries and have_cmd("iw"):
+        targets = [interface] if interface else _detect_wireless_ifaces()
+        for iface in targets:
+            proc = subprocess.run(["iw", "dev", iface, "scan"], capture_output=True, text=True)
+            if proc.returncode == 0 and proc.stdout.strip():
+                raw_entries = _parse_iw_scan(proc.stdout)
+                if raw_entries:
+                    break
+            else:
+                errors.append(f"iw dev {iface} scan failed: {proc.stderr.strip() or 'no output'}")
+
+    if not raw_entries:
+        detail = "; ".join(errors) if errors else "no supported wireless scanner found (nmcli/termux-wifi-scaninfo/iw)"
+        raise RuntimeError(f"Live wireless scan returned no APs: {detail}")
+
+    by_bssid = {}
+    for item in raw_entries:
+        bssid = item["bssid"]
+        if bssid not in by_bssid or item["rssi"] > by_bssid[bssid]["rssi"]:
+            by_bssid[bssid] = item
+
+    sorted_aps = sorted(by_bssid.values(), key=lambda x: x["rssi"], reverse=True)
+    limit = max(1, int(max_items))
+    return sorted_aps[:limit]
+
+
+def invoke_script(bssid, essid, rssi, out_wav, play):
+    if not os.path.isfile(SCRIPT_PATH):
+        raise RuntimeError(f"Sonification script not found at {SCRIPT_PATH}")
+
+    cmd = [
+        SCRIPT_PATH,
+        "--bssid", str(bssid),
+        "--essid", str(essid),
+        "--rssi", str(int(round(float(rssi)))),
+        "--out", str(out_wav),
+        "--mcp-json",
+    ]
+    if play:
+        cmd.append("--play")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        sys.stderr.flush()
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"Script failed (exit {proc.returncode}): {proc.stderr.strip()}")
+
+    stdout_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not stdout_lines:
+        raise RuntimeError("No JSON payload emitted by sonification script.")
+
+    return json.loads(stdout_lines[-1])
+
+
+def run_sonify_rf(args):
+    bssid = str(args.get("bssid", "00:00:00:00:00:00"))
+    essid = str(args.get("essid", "UNKNOWN_ESSID"))
+    rssi = args.get("rssi", -65)
+    out_wav = str(args.get("out_wav", "/tmp/em_spectrum_scan.wav"))
+    play = bool(args.get("play", False))
+
+    parsed = invoke_script(bssid, essid, rssi, out_wav, play)
+    return {"content": parsed.get("content", []), "isError": False}
+
+
+def run_sonify_rf_batch(args):
+    items = args.get("items")
+    if not isinstance(items, list) or len(items) == 0:
+        raise ValueError("'items' must be a non-empty list of RF entries.")
+
+    play = bool(args.get("play", False))
+    out_prefix = str(args.get("out_prefix", "/tmp/em_batch"))
+
+    combined_content = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Batch item at index {idx} must be an object.")
+        bssid = str(item.get("bssid", "00:00:00:00:00:00"))
+        essid = str(item.get("essid", "UNKNOWN_ESSID"))
+        rssi = item.get("rssi", -65)
+        safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", bssid) or f"idx{idx}"
+        default_wav = f"{out_prefix}_{idx:02d}_{safe_tag}.wav"
+        out_wav = str(item.get("out_wav") or default_wav)
+
+        parsed = invoke_script(bssid, essid, rssi, out_wav, play)
+        for block in parsed.get("content", []):
+            if isinstance(block, dict) and block.get("type") == "text":
+                block = {**block, "text": f"[{idx + 1}/{len(items)}] {block.get('text', '')}"}
+            combined_content.append(block)
+
+    return {"content": combined_content, "isError": False}
+
+
+def run_scan_and_sonify_rf(args):
+    interface = args.get("interface")
+    max_items = args.get("max_items", 8)
+    play = bool(args.get("play", False))
+    out_prefix = str(args.get("out_prefix", "/tmp/em_scan"))
+
+    scanned_items = scan_nearby_aps(interface=interface, max_items=max_items)
+    return run_sonify_rf_batch(
+        {
+            "items": scanned_items,
+            "play": play,
+            "out_prefix": out_prefix,
+        }
+    )
+
+
+def handle_message(msg):
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        client_version = params.get("protocolVersion", "2024-11-05")
+        send_response(
+            msg_id,
+            {
+                "protocolVersion": client_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            },
+        )
+    elif method == "notifications/initialized":
+        return
+    elif method == "ping":
+        send_response(msg_id, {})
+    elif method == "tools/list":
+        send_response(
+            msg_id,
+            {"tools": [SONIFY_RF_SCHEMA, SONIFY_RF_BATCH_SCHEMA, SCAN_AND_SONIFY_SCHEMA]},
+        )
+    elif method == "tools/call":
+        tool_name = params.get("name")
+        arguments = params.get("arguments") or {}
+        try:
+            if tool_name == "sonify_rf":
+                result = run_sonify_rf(arguments)
+            elif tool_name == "sonify_rf_batch":
+                result = run_sonify_rf_batch(arguments)
+            elif tool_name == "scan_and_sonify_rf":
+                result = run_scan_and_sonify_rf(arguments)
+            else:
+                send_response(
+                    msg_id,
+                    error={"code": -32601, "message": f"Unknown tool: {tool_name}"},
+                )
+                return
+            send_response(msg_id, result)
+        except Exception as exc:
+            send_response(
+                msg_id,
+                {
+                    "content": [{"type": "text", "text": f"Error: {exc}"}],
+                    "isError": True,
+                },
+            )
+    elif msg_id is not None:
+        send_response(
+            msg_id,
+            error={"code": -32601, "message": f"Method not found: {method}"},
+        )
+
+
+def main():
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"[!] Invalid JSON-RPC frame: {exc}\n")
+            sys.stderr.flush()
+            continue
+        handle_message(msg)
+
+
+if __name__ == "__main__":
+    main()
+EOF
+chmod +x ~/em_sonify_mcp_server.py
+cat << 'EOF' > ~/em_sonify_mcp_server.py
+#!/usr/bin/env python3
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+SCRIPT_PATH = os.path.expanduser(os.environ.get("EM_SONIFY_SCRIPT", "~/em_sonify_mcp.sh"))
+SERVER_INFO = {"name": "em-sonify-mcp", "version": "1.2.0"}
+
+SONIFY_RF_SCHEMA = {
+    "name": "sonify_rf",
+    "description": "Generate an RF sonification WAV and return MCP audio content for a BSSID, ESSID, and RSSI.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "bssid": {
+                "type": "string",
+                "description": "Access point BSSID MAC address (e.g., AA:BB:CC:11:22:33)",
+                "default": "00:00:00:00:00:00",
+            },
+            "essid": {
+                "type": "string",
+                "description": "Network ESSID label",
+                "default": "UNKNOWN_ESSID",
+            },
+            "rssi": {
+                "type": "number",
+                "description": "Signal strength in dBm (e.g., -30 to -95)",
+                "default": -65,
+            },
+            "play": {
+                "type": "boolean",
+                "description": "Play WAV audio in the terminal if a player is available",
+                "default": False,
+            },
+            "out_wav": {
+                "type": "string",
+                "description": "Optional output WAV file path",
+                "default": "/tmp/em_spectrum_scan.wav",
+            },
+        },
+    },
+}
+
+SONIFY_RF_BATCH_SCHEMA = {
+    "name": "sonify_rf_batch",
+    "description": "Sonify a sequence of BSSID, ESSID, and RSSI entries and return combined MCP audio content.",
+    "inputSchema": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "description": "Ordered list of RF entries to sonify in sequence",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "bssid": {"type": "string", "default": "00:00:00:00:00:00"},
+                        "essid": {"type": "string", "default": "UNKNOWN_ESSID"},
+                        "rssi": {"type": "number", "default": -65},
+                        "out_wav": {"type": "string"},
+                    },
+                },
+            },
+            "play": {
+                "type": "boolean",
+                "description": "Play each generated WAV in sequence if a terminal player is available",
+                "default": False,
+            },
+            "out_prefix": {
+                "type": "string",
+                "description": "Base path prefix when item out_wav is omitted",
+                "default": "/tmp/em_batch",
+            },
+        },
+    },
+}
+
+SCAN_AND_SONIFY_SCHEMA = {
+    "name": "scan_and_sonify_rf",
+    "description": "Scan nearby wireless APs (BSSID, ESSID, RSSI) and pass them in sequence into sonify_rf_batch.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "interface": {
+                "type": "string",
                 "description": "Optional wireless interface name (e.g., wlan0
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sonify_rf_batch","arguments":{"play":false,"items":[{"bssid":"AA:BB:CC:11:22:33","essid":"AP_24G","rssi":-72},{"bssid":"DD:EE:FF:44:55:66","essid":"AP_5G","rssi":-44}]}}}' \
