@@ -1,4 +1,45 @@
 #!/bin/bash
+mkdir -p ~/lab/php-debug
+cat << 'EOF' > ~/lab/php-debug/start_php_lab.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+SESSION="php_lab"
+WINDOW="capture"
+LAB_DIR="$HOME/lab/php-debug"
+ROUTER="$LAB_DIR/logger.php"
+WATCHER="$LAB_DIR/watch_jsonl.py"
+LOG_FILE="$LAB_DIR/requests.log"
+HOST_BIND="127.0.0.1:8080"
+
+METHOD_FILTER="${1:-*}"
+PREFIX_FILTER="${2:-*}"
+
+if tmux has-session -t "$SESSION" 2>/dev/null; then
+    exec tmux attach-session -t "$SESSION"
+fi
+
+for req in "$ROUTER" "$WATCHER"; do
+    if [[ ! -f "$req" ]]; then
+        echo "[!] Falta el archivo requerido: $req" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "$LAB_DIR"
+touch "$LOG_FILE"
+
+tmux new-session -d -s "$SESSION" -n "$WINDOW" \
+    "php -S $HOST_BIND $ROUTER"
+
+tmux split-window -v -t "$SESSION:$WINDOW" \
+    "tail -f $LOG_FILE | python3 $WATCHER '$METHOD_FILTER' '$PREFIX_FILTER'"
+
+tmux select-pane -t "$SESSION:$WINDOW.1"
+
+exec tmux attach-session -t "$SESSION"
+EOF
+chmod +x ~/lab/php-debug/start_php_lab.sh
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"mcp-smoke-client","version":"1.0.0"}}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
