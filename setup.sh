@@ -348,6 +348,106 @@ setup_dependencies() {
 
     # 🌐 External resources
     setup_resources
+cat << 'EOF' > sim_sde_milstein_nonlinear.py
+import numpy as np
+import matplotlib.pyplot as plt
+
+# SDE no lineal: dX_t = (mu * X_t - X_t^3) dt + sigma * X_t dW_t
+mu = 1.0          # parámetro de bifurcación / pozo doble
+sigma = 0.8       # intensidad de ruido multiplicativo
+T = 15.0
+dt = 0.002
+n_steps = int(T / dt)
+n_paths = 500
+
+X0 = 1.4
+Y0 = -0.7         # condiciones iniciales en lados opuestos para observar sincronización
+seed = 42
+
+rng = np.random.default_rng(seed)
+t = np.linspace(0.0, T, n_steps + 1)
+sqrt_dt = np.sqrt(dt)
+
+
+def milstein_step(x: np.ndarray, dw: np.ndarray, dt: float, mu: float, sigma: float) -> np.ndarray:
+    drift = mu * x - x**3
+    diffusion = sigma * x * dw
+    milstein_corr = 0.5 * (sigma**2) * x * (dw**2 - dt)
+    x_next = x + drift * dt + diffusion + milstein_corr
+    # Protección numérica ante explosión transitoria en pasos grandes
+    return np.clip(x_next, -1e6, 1e6)
+
+
+# 1) Ruido común (ambas copias reciben el mismo dW1)
+Xc = np.empty((n_paths, n_steps + 1))
+Yc = np.empty((n_paths, n_steps + 1))
+Xc[:, 0], Yc[:, 0] = X0, Y0
+
+# 2) Ruido independiente (dW1 para Xi, dW2 para Yi)
+Xi = np.empty((n_paths, n_steps + 1))
+Yi = np.empty((n_paths, n_steps + 1))
+Xi[:, 0], Yi[:, 0] = X0, Y0
+
+for k in range(n_steps):
+    dw1 = rng.normal(0.0, sqrt_dt, size=n_paths)
+    dw2 = rng.normal(0.0, sqrt_dt, size=n_paths)
+
+    Xc[:, k + 1] = milstein_step(Xc[:, k], dw1, dt, mu, sigma)
+    Yc[:, k + 1] = milstein_step(Yc[:, k], dw1, dt, mu, sigma)
+
+    Xi[:, k + 1] = milstein_step(Xi[:, k], dw1, dt, mu, sigma)
+    Yi[:, k + 1] = milstein_step(Yi[:, k], dw2, dt, mu, sigma)
+
+diff_common = np.abs(Xc - Yc)
+diff_indep = np.abs(Xi - Yi)
+
+same_sign_common = np.mean(np.sign(Xc[:, -1]) == np.sign(Yc[:, -1]))
+same_sign_indep = np.mean(np.sign(Xi[:, -1]) == np.sign(Yi[:, -1]))
+
+print(f"t = {T:.1f} | Ruido común        -> mediana |X-Y| = {np.median(diff_common[:, -1]):.3e}, mismo signo = {same_sign_common:.1%}")
+print(f"t = {T:.1f} | Ruido independiente -> mediana |X-Y| = {np.median(diff_indep[:, -1]):.3e}, mismo signo = {same_sign_indep:.1%}")
+
+fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8))
+
+# Panel 1: Trayectorias de una realización con ruido común vs independiente
+ax = axes[0]
+ax.plot(t, Xc[0], color="tab:blue", linewidth=1.6, label="Xc (común)")
+ax.plot(t, Yc[0], color="tab:cyan", linestyle="--", linewidth=1.6, label="Yc (común)")
+ax.plot(t, Xi[0], color="tab:red", linewidth=1.3, alpha=0.85, label="Xi (indep.)")
+ax.plot(t, Yi[0], color="tab:orange", linestyle="--", linewidth=1.3, alpha=0.85, label="Yi (indep.)")
+ax.set_xlabel("Tiempo $t$")
+ax.set_ylabel("Estado $X_t, Y_t$")
+ax.set_title("Trayectoria ejemplo (Milstein)")
+ax.grid(True, linestyle="--", alpha=0.4)
+ax.legend(loc="best", fontsize=8.5)
+
+# Panel 2: Convergencia de |X_t - Y_t| (mediana y percentiles 25-75)
+ax = axes[1]
+med_c = np.median(diff_common, axis=0)
+q25_c, q75_c = np.percentile(diff_common, [25, 75], axis=0)
+
+med_i = np.median(diff_indep, axis=0)
+q25_i, q75_i = np.percentile(diff_indep, [25, 75], axis=0)
+
+eps = 1e-15
+ax.plot(t, med_c + eps, color="tab:blue", linewidth=2.0, label="Mediana |Xc - Yc| (común)")
+ax.fill_between(t, q25_c + eps, q75_c + eps, color="tab:blue", alpha=0.18)
+
+ax.plot(t, med_i + eps, color="tab:red", linewidth=2.0, label="Mediana |Xi - Yi| (indep.)")
+ax.fill_between(t, q25_i + eps, q75_i + eps, color="tab:red", alpha=0.18)
+
+ax.set_yscale("log")
+ax.set_xlabel("Tiempo $t$")
+ax.set_ylabel(r"$|X_t - Y_t|$ (escala log)")
+ax.set_title("Sincronización bajo ruido común")
+ax.grid(True, which="both", linestyle="--", alpha=0.4)
+ax.legend(loc="best", fontsize=8.5)
+
+plt.tight_layout()
+plt.savefig("sde_milstein_nonlinear.png", dpi=150)
+print("Gráfica guardada en: sde_milstein_nonlinear.png")
+EOF
+python3 sim_sde_milstein_nonlinear.py
 
     echo "======================================"
     echo "✅ Dependencies Ready"
